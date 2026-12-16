@@ -73,7 +73,8 @@ jobs:
       # so it must not restore anything another run wrote: a poisoned build
       # backend in the cache would end up inside the published wheel. The
       # default is "auto", which caches, so it has to be switched off by name.
-      - uses: astral-sh/setup-uv@v10
+      # Pinned to a full version: setup-uv has published no major tags since v8.
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: false
       - name: Build sdist and wheel
