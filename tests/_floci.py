@@ -15,6 +15,7 @@ lost its daemon fails the job instead of quietly passing with nothing tested.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import urllib.error
 import urllib.request
@@ -22,6 +23,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import Any
 
 import pytest
 
@@ -93,12 +95,19 @@ def floci_endpoint() -> Iterator[str]:
     """
     from floci import FlociContainer
 
+    container: Any = None
     try:
         # Constructing the container already connects to the daemon, so it
         # belongs inside the try as much as starting it does.
         container = FlociContainer(image=FLOCI_IMAGE)
         container.start()
     except Exception as error:  # noqa: BLE001 - docker-py raises a dozen types
+        if container is not None:
+            # start() can fail after the container exists (a readiness wait
+            # timing out). Nothing else reaps it when Ryuk is disabled, as
+            # CONTRIBUTING.md suggests for rootless Podman.
+            with contextlib.suppress(Exception):
+                container.stop()
         message = (
             f"could not start {FLOCI_IMAGE} ({type(error).__name__}: {error}). "
             "The object storage tests need a running Docker or Podman daemon."
