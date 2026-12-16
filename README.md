@@ -74,7 +74,9 @@ make build
 
 Requires Python 3.12 or newer and Ray 2.53 or newer. CI tests Python 3.12
 against both the newest Ray and the oldest supported one, so an install next to
-an older Ray cluster is tested, not assumed.
+an older Ray cluster is tested, not assumed. `pylance` is held below 15 for now:
+lance-ray 0.5.0 imports a name pylance 15 removed, and the cap goes once a
+lance-ray release carries the fix.
 
 ## API
 
