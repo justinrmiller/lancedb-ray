@@ -32,7 +32,7 @@ jobs:
       tag_name: ${{ steps.release.outputs.tag_name }}
       version: ${{ steps.release.outputs.version }}
     steps:
-      - uses: googleapis/release-please-action@v4
+      - uses: googleapis/release-please-action@v5
         id: release
         with:
           config-file: .release-please-config.json
@@ -65,7 +65,7 @@ jobs:
       # Attaching the built artifacts to the GitHub release.
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.release-please.outputs.tag_name }}
           persist-credentials: false
@@ -73,7 +73,7 @@ jobs:
       # so it must not restore anything another run wrote: a poisoned build
       # backend in the cache would end up inside the published wheel. The
       # default is "auto", which caches, so it has to be switched off by name.
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v10
         with:
           enable-cache: false
       - name: Build sdist and wheel
