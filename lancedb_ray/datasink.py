@@ -32,6 +32,13 @@ from ._retry import (
     is_definitely_not_applied,
     is_transient,
 )
+from ._schema import (
+    SchemaMode,
+    diff_schema,
+    evolve_table,
+    new_columns_error,
+    validate_schema_mode,
+)
 from .connection import LanceDBConnectionSpec, connect, list_table_names
 
 if TYPE_CHECKING:
@@ -185,6 +192,22 @@ def _align_to_schema(block: pa.Table, schema: pa.Schema) -> pa.Table:
     return block.select(list(schema.names))
 
 
+def _with_declared_types(schema: pa.Schema, declared: Optional[pa.Schema]) -> pa.Schema:
+    """Take each field's type from ``declared`` where it lists the field.
+
+    Lets a caller choose the type a new column gets -- ``float32`` for rows
+    that carry ``float64``, say -- without having to list every column.
+    """
+    if declared is None:
+        return schema
+    return pa.schema(
+        [
+            declared.field(field.name) if field.name in declared.names else field
+            for field in schema
+        ]
+    )
+
+
 class LanceDBDatasink(Datasink[WriteStats]):
     """Write a Ray :class:`~ray.data.Dataset` into a LanceDB table.
 
@@ -220,6 +243,14 @@ class LanceDBDatasink(Datasink[WriteStats]):
         write_parallelism: How many parts the client uploads concurrently
             within one transaction.
         retry_policy: Retry behaviour for failed batches.
+        schema_mode: What an append or upsert into an existing table does with
+            columns the rows have and the table lacks. ``error`` (default)
+            fails the write with an error that names them. ``merge`` adds them
+            to the table, as nullable columns that read as null for existing
+            rows, before any rows are written. Either way the check is made on
+            the rows as they reach LanceDB, after ``transform_fn``. A column's
+            type comes from ``schema`` when it lists the column, else from the
+            rows.
     """
 
     def __init__(
@@ -240,8 +271,10 @@ class LanceDBDatasink(Datasink[WriteStats]):
         when_not_matched_by_source_delete: Union[bool, str] = False,
         on_batch_error: OnBatchError = "raise",
         retry_policy: Optional[RetryPolicy] = None,
+        schema_mode: SchemaMode = "error",
     ) -> None:
         normalized_on = validate_write_args(mode, on)
+        validate_schema_mode(schema_mode)
         if rows_per_transaction <= 0:
             raise ValueError(
                 f"rows_per_transaction must be positive, got {rows_per_transaction}"
@@ -273,6 +306,10 @@ class LanceDBDatasink(Datasink[WriteStats]):
         self._when_not_matched_insert_all = when_not_matched_insert_all
         self._when_not_matched_by_source_delete = when_not_matched_by_source_delete
         self._on_batch_error: OnBatchError = on_batch_error
+        self._schema_mode: SchemaMode = schema_mode
+        # The existing table's schema, taken on the driver in on_write_start
+        # for an append or upsert. None when this write creates the table.
+        self._table_schema: Optional[pa.Schema] = None
         if retry_policy is not None:
             self._retry_policy = retry_policy
         elif mode == "upsert":
@@ -336,6 +373,45 @@ class LanceDBDatasink(Datasink[WriteStats]):
             db.create_table(
                 self._table_name, schema=effective_schema, mode="create", exist_ok=True
             )
+        else:
+            # Snapshot the schema for the write tasks, which compare their rows
+            # against it. The check cannot be made here: Ray reports the schema
+            # of the first bundle entering the write operator, and when it fuses
+            # an upstream map_batches into that operator, that bundle predates
+            # the map. A map that adds a column would go unseen, and one that
+            # drops a column would be refused though the write would succeed.
+            self._table_schema = db.open_table(self._table_name).schema
+
+    def _reconcile_columns(self, table: Any, schema: pa.Schema) -> Any:
+        """Handle columns this task's rows have and the table lacked.
+
+        Left alone, such a column fails the write with a backend error ("field
+        'x' does not exist in table schema"). ``error`` mode raises one that
+        names the columns and the way out instead. ``merge`` mode adds them,
+        then returns a fresh handle so the write sees the new schema.
+
+        Every task that finds new columns tries to add them, so all but the
+        first find them already added; :func:`evolve_table` re-reads the table
+        and accepts that. The snapshot is compared first, so a write that adds
+        no columns costs nothing extra.
+        """
+        if self._table_schema is None:
+            return table
+        diff = diff_schema(self._table_schema, schema)
+        if not diff:
+            return table
+        if self._schema_mode == "error":
+            raise new_columns_error(self._table_name, diff)
+
+        def open_table() -> Any:
+            return connect(self._spec).open_table(self._table_name)
+
+        evolve_table(
+            open_table,
+            _with_declared_types(schema, self._schema),
+            table_name=self._table_name,
+        )
+        return open_table()
 
     def write(self, blocks: Iterable[Block], ctx: TaskContext) -> WriteStats:
         """Write one task's blocks as a single LanceDB transaction by default.
@@ -378,6 +454,8 @@ class LanceDBDatasink(Datasink[WriteStats]):
 
         if not batches or schema is None:
             return stats
+
+        table = self._reconcile_columns(table, schema)
 
         if self._max_rows_per_request is not None or (
             self._max_bytes_per_request is not None

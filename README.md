@@ -72,11 +72,11 @@ uv venv --python 3.12
 make build
 ```
 
-Requires Python 3.12 or newer and Ray 2.53 or newer. CI tests Python 3.12
-against both the newest Ray and the oldest supported one, so an install next to
-an older Ray cluster is tested, not assumed. `pylance` is held below 15 for now:
-lance-ray 0.5.0 imports a name pylance 15 removed, and the cap goes once a
-lance-ray release carries the fix.
+Requires Python 3.12 or newer, Ray 2.53 or newer and LanceDB 0.40 or newer. CI
+tests Python 3.12 against both the newest Ray and the oldest supported one, so an
+install next to an older Ray cluster is tested, not assumed. `pylance` is held
+below 15 for now: lance-ray 0.5.0 imports a name pylance 15 removed, and the
+cap goes once a lance-ray release carries the fix.
 
 ## API
 
@@ -101,6 +101,7 @@ lance-ray release carries the fix.
 | `on` | Key column(s) to match on — required for `upsert` |
 | `partition_on_keys` | Hash-partition on `on` before an upsert (default `True`) |
 | `transform_fn` | Per-batch transform applied before writing (e.g. computing embeddings) |
+| `schema_mode` | `error` (default) or `merge`: what an `append` or `upsert` into an existing table does with columns the table lacks (see [Adding columns on write](#adding-columns-on-write)) |
 | `on_batch_error` | `raise` (default) or `skip` |
 | `local_write_strategy` | `auto` (default), `fragment`, `api` |
 | `rows_per_transaction` | Rows Ray bundles per write task = transaction size |
@@ -168,6 +169,36 @@ a loud error instead of corrupt data.
 This costs a shuffle. It changes nothing when the source's keys are already unique (a
 unique key can only occupy one block), so `partition_on_keys=False` skips it when you know
 that to be true.
+
+## Adding columns on write
+
+An `append` or `upsert` whose rows carry a column the table lacks fails by default, with
+an error that names the column. With `schema_mode="merge"` the column is added to the
+table instead, and the rows already there read it as null:
+
+```python
+# Each new row now carries a quality score; the rows already in the table read null.
+scored = ds.map_batches(add_quality_score, batch_format="pyarrow")
+ldbr.write_lancedb(scored, "embeddings", uri="/data/lancedb", schema_mode="merge")
+```
+
+- **Only new top-level columns are added, always as nullable.** A column the table
+  already has is written as it is in `error` mode: LanceDB casts compatible types and
+  rejects the rest. A new column takes the incoming rows' type, or the one `schema=`
+  gives it.
+- **The columns are added before any rows are written**, as a commit of their own,
+  because Lance fixes a fragment's columns when it writes it. A local fragment-path
+  append that adds a column therefore moves the table forward two versions rather than
+  one. A write that adds no columns still makes one.
+- **A failed write leaves the new columns behind, empty.** Rerunning it finds them and
+  adds nothing, so retries converge.
+- **On the local fragment path, merge mode reads one block of the input first** to learn
+  its schema, which runs your pipeline (including `transform_fn`) for that block.
+  Passing `schema=` skips the read.
+- **On the table API path the check runs in the write tasks**, on the rows each task is
+  about to write. That is after `transform_fn` and after any `map_batches` Ray fused into
+  the write, so a column either of them adds counts, and one they drop does not.
+- `create` and `overwrite` ignore `schema_mode`: they set the table's schema anyway.
 
 ## Other notes and trade-offs
 

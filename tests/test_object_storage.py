@@ -8,8 +8,9 @@ a container runtime; ``make test-s3`` runs only these.
 
 The assertions mirror what the local suite already checks, on the cases where
 object storage takes a genuinely different code path: the fragment write and
-its single commit, the probes that decide what an empty overwrite means, and
-the table API path that upserts go through.
+its single commit, the probes that decide what an empty overwrite means, the
+table API path that upserts go through, and adding the columns
+``schema_mode="merge"`` brings, which is a commit of its own.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from typing import Any
 
 import lance
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 import ray
 from lancedb_ray import read_lancedb, write_lancedb
@@ -154,6 +156,74 @@ class TestUpsert:
         assert labels[10] == "row-10"
         assert labels[75] == "new-75"
         assert labels[149] == "new-149"
+
+
+def with_score(table: pa.Table) -> pa.Table:
+    """``table`` plus a ``score`` column of ``id / 2``."""
+    scores = pc.divide(pc.cast(table.column("id"), pa.float64()), 2.0)
+    return table.append_column("score", scores)
+
+
+class TestSchemaEvolution:
+    def test_a_fragment_append_adds_the_column_then_the_rows(
+        self, s3_backend: Backend
+    ) -> None:
+        """Two versions: the metadata-only column add, then the append."""
+        s3_backend.create("items", make_table(100))
+        before = version_count(s3_backend)
+
+        write_lancedb(
+            dataset_of(with_score(make_table(200, start=1000)), blocks=4),
+            "items",
+            uri=s3_backend.uri,
+            mode="append",
+            schema_mode="merge",
+            **s3_backend.kwargs,
+        )
+
+        assert version_count(s3_backend) == before + 2
+        rows = s3_backend.rows("items")
+        scores = dict(
+            zip(rows["id"].to_pylist(), rows["score"].to_pylist(), strict=True)
+        )
+        assert len(scores) == 300
+        assert scores[0] is None
+        assert scores[1001] == 500.5
+
+    def test_an_upsert_adds_the_column(self, s3_backend: Backend) -> None:
+        s3_backend.create("items", make_table(100))
+
+        write_lancedb(
+            dataset_of(with_score(make_table(100, start=50, label="new"))),
+            "items",
+            uri=s3_backend.uri,
+            mode="upsert",
+            on="id",
+            schema_mode="merge",
+            **s3_backend.kwargs,
+        )
+
+        rows = {row["id"]: row for row in s3_backend.rows("items").to_pylist()}
+        assert len(rows) == 150
+        assert rows[10]["score"] is None and rows[10]["label"] == "row-10"
+        assert rows[60]["score"] == 30.0 and rows[60]["label"] == "new-60"
+
+    def test_error_mode_leaves_the_table_as_it_was(self, s3_backend: Backend) -> None:
+        s3_backend.create("items", make_table(100))
+        before = version_count(s3_backend)
+
+        with pytest.raises(ValueError, match=r"\['score'\]"):
+            write_lancedb(
+                dataset_of(with_score(make_table(50, start=1000)), blocks=2),
+                "items",
+                uri=s3_backend.uri,
+                mode="append",
+                **s3_backend.kwargs,
+            )
+
+        assert version_count(s3_backend) == before
+        assert "score" not in s3_backend.open("items").schema.names
+        assert s3_backend.count("items") == 100
 
 
 class TestReads:

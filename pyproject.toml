@@ -38,7 +38,10 @@ dependencies = [
     # The vLLM example also needs 2.53, for a different reason; its README
     # covers that.
     "ray[data]>=2.53.0",
-    "lancedb>=0.24.0",
+    # 0.40 is the first LanceDB whose Cloud/Enterprise client can add columns
+    # from a schema (lancedb#4244), which schema_mode="merge" relies on to add
+    # new columns to a db:// table.
+    "lancedb>=0.40.0",
     "lance-ray>=0.5.0",
     # Imported directly (io.py, connection.py), so declared rather than left to
     # arrive through lance-ray. 9.0 is lance-ray's own floor.

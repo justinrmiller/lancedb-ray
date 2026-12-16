@@ -92,6 +92,18 @@ class FakeRemoteTable:
     def create_index(self, *args: Any, **kwargs: Any) -> Any:
         return self._inner.create_index(*args, **kwargs)
 
+    def add_columns(self, transforms: Any) -> Any:
+        """SQL expressions, or all-null columns from a field or schema.
+
+        The real client also accepts data, but it executes nothing in Python:
+        a UDF has nowhere to run, so one is refused here as it is there.
+        """
+        if callable(transforms):
+            raise NotImplementedError(
+                "add_columns with a Python function is not supported on LanceDB cloud"
+            )
+        return self._inner.add_columns(transforms)
+
     # -- unsupported remotely ---------------------------------------------
 
     def to_arrow(self) -> Any:
