@@ -101,4 +101,4 @@ one, and writing into a missing bucket fails deep in the S3 client with
 will be rejected; create the bucket yourself there, as you would anyway.
 
 **Verified with podman as well as Docker.** The compose file is standard; any
-runtime that can run `floci/floci:latest` and publish `:4566` works.
+runtime that can run `floci/floci:2.7.0` (the tag the test suite pins) and publish `:4566` works.

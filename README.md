@@ -272,6 +272,11 @@ service:
 LANCEDB_URI=db://your-db LANCEDB_API_KEY=... pytest -m enterprise
 ```
 
+The `object_storage` tests run writes and reads against S3, using a
+[Floci](https://floci.io/) emulator that testcontainers starts in Docker
+or Podman. `make test` runs them when a container runtime is reachable and skips them
+when it is not; `make test-s3` runs only them, and fails instead of skipping.
+
 Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/):
 `fix:` cuts a patch release, `feat:` a minor one, and the version in
 `pyproject.toml` is written by automation rather than by hand. See

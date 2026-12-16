@@ -7,7 +7,7 @@
 # as a write to real S3 -- object_store, multipart uploads and all.
 services:
   floci:
-    image: floci/floci:latest
+    image: floci/floci:2.7.0
     container_name: lancedb-ray-floci
     ports:
       - "4566:4566"

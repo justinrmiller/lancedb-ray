@@ -9,10 +9,16 @@ import tempfile
 from collections.abc import Iterator
 from typing import Any
 
-import numpy as np
-import pyarrow as pa
-import pytest
-import ray
+# Ray reads this once, when it is first imported, so setting it in a fixture is
+# too late. Left on, a driver started by ``uv run`` makes Ray upload the checkout
+# and build workers a venv of their own, without the dev extras -- so a worker
+# that has to import a test module fails on ``import pytest``.
+os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")
+
+import numpy as np  # noqa: E402
+import pyarrow as pa  # noqa: E402
+import pytest  # noqa: E402
+import ray  # noqa: E402
 
 # Ensure the ``tests`` package directory is importable from Ray workers, which
 # don't inherit pytest's sys.path.
@@ -24,6 +30,7 @@ import lancedb_ray  # noqa: E402
 from lancedb_ray.connection import clear_connection_cache  # noqa: E402
 
 from _fakes import fake_uri, install_fake_remote  # noqa: E402
+from _floci import floci_endpoint, new_location  # noqa: E402
 from _ray_test_support import (  # noqa: E402
     patch_memory_profiler,
     patch_psutil_for_containers,
@@ -40,7 +47,6 @@ def ray_context() -> Iterator[None]:
     container/PID-namespace failure modes patched below. Set
     ``RAY_TEST_ADDRESS`` to run against an existing cluster instead.
     """
-    os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")
     patch_psutil_for_containers()
 
     if ray.is_initialized():
@@ -184,6 +190,10 @@ class Backend:
     Lets one test body run against both the local/OSS backend and the
     Cloud/Enterprise backend, which is the point: the public API is supposed to
     behave identically even though the strategies underneath differ completely.
+
+    The ``s3`` kind is an OSS database in object storage. It takes the same
+    local code paths, so it is not remote; its kwargs carry the
+    ``storage_options`` both LanceDB and ``write_lancedb`` need to reach it.
     """
 
     def __init__(self, kind: str, uri: str, kwargs: dict[str, Any]) -> None:
@@ -223,3 +233,21 @@ def backend(request: pytest.FixtureRequest, db_dir: str) -> Backend:
     if request.param == "local":
         return Backend("local", db_dir, {})
     return Backend("remote", fake_uri(db_dir), {"api_key": "fake-api-key"})
+
+
+@pytest.fixture(scope="session")
+def floci_s3() -> Iterator[str]:
+    """Endpoint of a Floci S3 emulator, started once for the session.
+
+    Skips every test that uses it when no container runtime is reachable; see
+    ``tests/_floci.py`` for the switch that makes that a failure instead.
+    """
+    with floci_endpoint() as endpoint:
+        yield endpoint
+
+
+@pytest.fixture
+def s3_backend(floci_s3: str) -> Backend:
+    """An empty database under its own prefix in the emulator's bucket."""
+    location = new_location(floci_s3)
+    return Backend("s3", location.uri, {"storage_options": location.storage_options})

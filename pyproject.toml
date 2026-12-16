@@ -60,6 +60,8 @@ dev = [
     "mypy>=2.0.0",
     "ruff>=0.17.0",
     "pandas>=2.0.0",
+    # Starts the Floci S3 emulator for tests/test_object_storage.py.
+    "testcontainers-floci>=0.4.0",
 ]
 
 [project.urls]
@@ -101,6 +103,7 @@ addopts = [
 ]
 markers = [
     "enterprise: live tests against a real LanceDB Cloud/Enterprise endpoint (needs LANCEDB_URI + LANCEDB_API_KEY)",
+    "object_storage: tests against a Floci S3 emulator started by testcontainers (need Docker or Podman; skip without one unless LANCEDB_RAY_REQUIRE_S3=1)",
 ]
 
 [tool.coverage.run]
@@ -135,6 +138,8 @@ module = [
     "pyarrow.*",
     "pandas.*",
     "psutil.*",
+    # testcontainers-floci ships no py.typed marker.
+    "floci.*",
 ]
 ignore_missing_imports = true
 
