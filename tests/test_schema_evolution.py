@@ -209,6 +209,62 @@ class TestAppend:
         assert target.schema().field("score").type == pa.float64()
         assert target.rows_by_id()[102]["score"] == 3.0
 
+    def test_a_column_the_callers_schema_omits_is_still_added(
+        self, target: Target
+    ) -> None:
+        """The rows decide which columns are added; ``schema=`` only sets types."""
+        target.backend.create("items", make_table(4))
+
+        write_lancedb(
+            dataset_of(with_score(make_table(3, start=100))),
+            "items",
+            uri=target.uri,
+            mode="append",
+            schema=make_table(1).schema,
+            schema_mode="merge",
+            **target.write_kwargs,
+        )
+
+        assert target.rows_by_id()[102]["score"] == 51.0
+        assert target.rows_by_id()[0]["score"] is None
+
+    def test_a_column_the_callers_schema_lists_and_the_rows_lack_is_not_added(
+        self, target: Target
+    ) -> None:
+        target.backend.create("items", make_table(4))
+        declared = with_score(make_table(1)).schema
+
+        write_lancedb(
+            dataset_of(make_table(3, start=100)),
+            "items",
+            uri=target.uri,
+            mode="append",
+            schema=declared,
+            schema_mode="merge",
+            **target.write_kwargs,
+        )
+
+        assert "score" not in target.schema().names
+        assert target.backend.count("items") == 7
+
+    def test_error_mode_names_a_column_the_callers_schema_omits(
+        self, target: Target
+    ) -> None:
+        """The diagnosis is made on the rows, not on ``schema=``."""
+        target.backend.create("items", make_table(4))
+
+        with pytest.raises(Exception, match=r"\['score'\].*schema_mode='merge'"):
+            write_lancedb(
+                dataset_of(with_score(make_table(3, start=100))),
+                "items",
+                uri=target.uri,
+                mode="append",
+                schema=make_table(1).schema,
+                **target.write_kwargs,
+            )
+
+        assert "score" not in target.schema().names
+
 
 def _ray_handles_this_pandas() -> bool:
     """Whether Ray's ``from_pandas`` runs against the installed pandas.
@@ -274,8 +330,100 @@ class TestInputsWithoutAnArrowSchema:
         assert rows[0]["score"] is None
 
 
+class TestColumnsWithoutAType:
+    """A new column whose values are all null: Arrow infers type ``null``."""
+
+    @staticmethod
+    def null_scores(n: int, start: int) -> pa.Table:
+        return make_table(n, start=start).append_column("score", pa.nulls(n))
+
+    def test_is_refused_and_the_table_left_alone(self, target: Target) -> None:
+        target.backend.create("items", make_table(4))
+        version = target.version()
+
+        with pytest.raises(Exception, match=r"\['score'\].*no type"):
+            write_lancedb(
+                dataset_of(self.null_scores(3, 100)),
+                "items",
+                uri=target.uri,
+                mode="append",
+                schema_mode="merge",
+                **target.write_kwargs,
+            )
+
+        assert "score" not in target.schema().names
+        assert target.version() == version
+        assert target.backend.count("items") == 4
+
+    def test_a_list_column_of_empty_lists_is_refused(self, target: Target) -> None:
+        """Arrow infers ``list<null>``, which could never hold an element."""
+        target.backend.create("items", make_table(4))
+        incoming = make_table(2, start=100).append_column(
+            "tags", pa.array([[], []], pa.list_(pa.null()))
+        )
+
+        with pytest.raises(Exception, match=r"\['tags'\].*no type"):
+            write_lancedb(
+                dataset_of(incoming),
+                "items",
+                uri=target.uri,
+                mode="append",
+                schema_mode="merge",
+                **target.write_kwargs,
+            )
+
+        assert "tags" not in target.schema().names
+
+    def test_takes_the_type_schema_gives_it(self, target: Target) -> None:
+        target.backend.create("items", make_table(4))
+        declared = with_score(make_table(1)).schema
+
+        write_lancedb(
+            dataset_of(self.null_scores(3, 100)),
+            "items",
+            uri=target.uri,
+            mode="append",
+            schema=declared,
+            schema_mode="merge",
+            **target.write_kwargs,
+        )
+
+        assert target.schema().field("score").type == pa.float64()
+        assert target.rows_by_id()[101]["score"] is None
+        assert target.backend.count("items") == 7
+
+
 class TestFragmentHelpers:
     """The driver-side pieces of the fragment path, called directly."""
+
+    def test_the_callers_schema_stays_when_nothing_was_lined_up(
+        self, db_dir: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Ray reported no schema, so no block was conformed to the table."""
+        import lance_ray
+        from lancedb_ray import io
+
+        Backend("local", db_dir, {}).create("items", make_table(4))
+        passed: list[Any] = []
+        monkeypatch.setattr(io, "_arrow_schema", lambda ds: None)
+        monkeypatch.setattr(
+            lance_ray,
+            "write_lance",
+            lambda ds, **kwargs: passed.append(kwargs["schema"]),
+        )
+        declared = make_table(1).schema
+
+        write_lancedb(
+            dataset_of(make_table(2, start=100)),
+            "items",
+            uri=db_dir,
+            mode="append",
+            schema=declared,
+            schema_mode="merge",
+            local_write_strategy="fragment",
+        )
+
+        assert passed == [declared]
 
     def test_blocks_take_the_tables_order_and_types(self) -> None:
         target = pa.schema([("id", pa.int64()), ("score", pa.float64())])
@@ -283,13 +431,23 @@ class TestFragmentHelpers:
             {"score": pa.array([1.5], pa.float32()), "id": pa.array([7], pa.int32())}
         )
 
-        assert _conform_to_table(block, target=target).schema == target
+        assert _conform_to_table(block, target=target, table="items").schema == target
 
     def test_a_column_the_block_lacks_is_not_invented(self) -> None:
         target = pa.schema([("id", pa.int64()), ("score", pa.float64())])
         block = pa.table({"id": pa.array([7], pa.int64())})
 
-        assert _conform_to_table(block, target=target).column_names == ["id"]
+        assert _conform_to_table(block, target=target, table="items").column_names == [
+            "id"
+        ]
+
+    def test_a_column_the_table_lacks_is_refused_rather_than_dropped(self) -> None:
+        """A block carrying a column the pre-write schema did not show."""
+        target = pa.schema([("id", pa.int64())])
+        block = pa.table({"id": pa.array([7], pa.int64()), "score": [1.5]})
+
+        with pytest.raises(ValueError, match=r"\['score'\].*'items'"):
+            _conform_to_table(block, target=target, table="items")
 
     @pytest.fixture
     def spec(self, db_dir: str) -> LanceDBConnectionSpec:
@@ -299,7 +457,7 @@ class TestFragmentHelpers:
     def explain(
         self, spec: LanceDBConnectionSpec, table: pa.Table, error: Exception
     ) -> None:
-        _explain_new_columns(dataset_of(table), spec, "items", schema=None, error=error)
+        _explain_new_columns(dataset_of(table), spec, "items", error=error)
 
     def test_new_columns_are_named(self, spec: LanceDBConnectionSpec) -> None:
         with pytest.raises(ValueError, match=r"\['score'\]"):

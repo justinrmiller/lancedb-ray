@@ -185,19 +185,30 @@ ldbr.write_lancedb(scored, "embeddings", uri="/data/lancedb", schema_mode="merge
 - **Only new top-level columns are added, always as nullable.** A column the table
   already has is written as it is in `error` mode: LanceDB casts compatible types and
   rejects the rest. A new column takes the incoming rows' type, or the one `schema=`
-  gives it.
+  gives it; a column `schema=` lists and the rows lack is not added. Declare the type
+  with `schema=` when the rows may not settle it: a column whose first values are all
+  null (or all empty lists) has no type and is refused, and on the table API path each write task infers
+  the type from its own rows, so tasks can disagree.
 - **The columns are added before any rows are written**, as a commit of their own,
   because Lance fixes a fragment's columns when it writes it. A local fragment-path
   append that adds a column therefore moves the table forward two versions rather than
   one. A write that adds no columns still makes one.
 - **A failed write leaves the new columns behind, empty.** Rerunning it finds them and
   adds nothing, so retries converge.
-- **On the local fragment path, merge mode reads one block of the input first** to learn
-  its schema, which runs your pipeline (including `transform_fn`) for that block.
-  Passing `schema=` skips the read.
+- **On the local fragment path, merge mode reads the input's schema first.** Ray answers
+  from metadata when it can (a Parquet or Arrow source with no map after it); otherwise it
+  runs your pipeline, including `transform_fn`, for one block. The columns are added from
+  that schema, so a block that carries a column it lacked fails the write rather than
+  losing the column.
 - **On the table API path the check runs in the write tasks**, on the rows each task is
   about to write. That is after `transform_fn` and after any `map_batches` Ray fused into
   the write, so a column either of them adds counts, and one they drop does not.
+- **Blocks have to carry the same columns.** On the local fragment path that holds for
+  the whole input. On the table API path it holds for the blocks one write task
+  receives; tasks are checked separately, so a column only some tasks' rows carry is
+  added in merge mode and reads null for the other tasks' rows. A block that breaks
+  the rule fails the write instead of losing the column. Before 0.2 the table API path
+  dropped it without an error.
 - `create` and `overwrite` ignore `schema_mode`: they set the table's schema anyway.
 
 ## Other notes and trade-offs

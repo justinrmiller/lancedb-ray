@@ -78,15 +78,19 @@ class StandInTable:
         *,
         fails_with: Optional[Exception] = None,
         concurrent_schema: Optional[pa.Schema] = None,
+        failures: Optional[int] = None,
     ) -> None:
         self.schema = schema
         self.added: list[pa.Schema] = []
         self._fails_with = fails_with
         self._concurrent_schema = concurrent_schema
+        # How many adds fail before they start working; None means all of them.
+        self._failures = failures
 
     def add_columns(self, transforms: Any) -> None:
         self.added.append(transforms)
-        if self._fails_with is not None:
+        failing = self._failures is None or len(self.added) <= self._failures
+        if self._fails_with is not None and failing:
             if self._concurrent_schema is not None:
                 self.schema = self._concurrent_schema
             raise self._fails_with
@@ -104,6 +108,46 @@ class TestEvolveTable:
         (schema,) = table.added
         assert schema.field("score").nullable
         assert schema.field("score").type == pa.float64()
+
+    @pytest.mark.parametrize(
+        "inferred",
+        [
+            pa.null(),
+            pa.list_(pa.null()),
+            pa.struct([("x", pa.null())]),
+            pa.map_(pa.string(), pa.null()),
+            pa.dictionary(pa.int8(), pa.null()),
+        ],
+        ids=["null", "list", "struct", "map", "dictionary"],
+    )
+    def test_a_column_with_no_type_is_refused(self, inferred: pa.DataType) -> None:
+        """All-null values infer ``null``, all-empty lists ``list<null>``."""
+        table = StandInTable(BASE)
+
+        with pytest.raises(ValueError, match=r"\['score'\].*schema="):
+            evolve_table(
+                lambda: table,
+                with_fields(pa.field("score", inferred)),
+                table_name="items",
+            )
+
+        assert table.added == []
+
+    @pytest.mark.parametrize(
+        "data_type",
+        [
+            pa.list_(pa.struct([("name", pa.string())])),
+            pa.dictionary(pa.int8(), pa.string()),
+        ],
+        ids=["list-of-struct", "dictionary"],
+    )
+    def test_a_null_free_nested_type_is_added(self, data_type: pa.DataType) -> None:
+        table = StandInTable(BASE)
+        tags = pa.field("tags", data_type)
+
+        assert evolve_table(lambda: table, with_fields(tags), table_name="items") == [
+            "tags"
+        ]
 
     def test_nothing_new_adds_nothing(self) -> None:
         table = StandInTable(BASE)
@@ -128,12 +172,33 @@ class TestEvolveTable:
             concurrent_schema=with_fields(pa.field("score", pa.string())),
         )
 
-        with pytest.raises(ValueError, match=r"score \(table has string"):
+        with pytest.raises(ValueError, match=r"score \(table has string.*schema="):
             evolve_table(
                 lambda: table,
                 with_fields(pa.field("score", pa.float64())),
                 table_name="items",
             )
+
+    def test_columns_another_writer_added_only_some_of_are_finished(self) -> None:
+        """The other writer added ``score``; this one still adds ``rank``."""
+        wanted = with_fields(
+            pa.field("score", pa.float64()), pa.field("rank", pa.int32())
+        )
+        table = StandInTable(
+            BASE,
+            fails_with=ValueError("Column score already exists in the dataset"),
+            concurrent_schema=with_fields(pa.field("score", pa.float64())),
+            failures=1,
+        )
+
+        added = evolve_table(lambda: table, wanted, table_name="items")
+
+        assert added == ["rank"]
+        assert table.schema.names == wanted.names
+        assert [schema.names for schema in table.added] == [
+            ["score", "rank"],
+            ["rank"],
+        ]
 
     def test_a_failure_that_is_not_a_race_is_raised_as_is(self) -> None:
         failure = PermissionError("denied")

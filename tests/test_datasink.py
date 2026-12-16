@@ -356,6 +356,18 @@ class TestColumnReconciliation:
 
         assert stats.num_rows == 5
 
+    def test_error_mode_accepts_columns_added_since_the_snapshot(
+        self, seeded_spec: LanceDBConnectionSpec
+    ) -> None:
+        """Another writer added ``score`` after on_write_start; the rows fit now."""
+        sink = LanceDBDatasink(seeded_spec, "items")
+        sink.on_write_start(make_table(1).schema)
+        self.items(seeded_spec).add_columns(pa.schema([("score", pa.float64())]))
+
+        stats = sink.write(iter([with_score(make_table(5, start=100))]), ctx=None)  # type: ignore[arg-type]
+
+        assert stats.num_rows == 5
+
     def test_skip_does_not_swallow_a_new_column(
         self, seeded_spec: LanceDBConnectionSpec
     ) -> None:
@@ -706,13 +718,69 @@ class TestSchemaAlignmentAcrossBlocks:
         assert stats.num_rows == 10
         assert stats.num_batches == 1
 
+    @staticmethod
+    def with_label(table: pa.Table, labels: pa.Array) -> pa.Table:
+        return table.set_column(table.schema.get_field_index("label"), "label", labels)
+
+    def test_a_column_typed_null_in_one_block_takes_the_others_type(
+        self, seeded_spec: LanceDBConnectionSpec
+    ) -> None:
+        """Before, the reader refused the second block and skip dropped both."""
+        sink = LanceDBDatasink(seeded_spec, "items", on_batch_error="skip")
+        all_null = self.with_label(make_table(2, start=100), pa.nulls(2))
+
+        stats = sink.write(
+            iter([all_null, make_table(2, start=200)]),
+            ctx=None,  # type: ignore[arg-type]
+        )
+
+        assert (stats.num_rows, stats.num_skipped_rows) == (4, 0)
+
+    def test_irreconcilable_types_fail_even_under_skip(
+        self, seeded_spec: LanceDBConnectionSpec
+    ) -> None:
+        sink = LanceDBDatasink(seeded_spec, "items", on_batch_error="skip")
+        as_numbers = self.with_label(make_table(2, start=100), pa.array([1.5, 2.5]))
+
+        with pytest.raises(ValueError, match="cannot be reconciled"):
+            sink.write(
+                iter([as_numbers, make_table(2, start=200)]),
+                ctx=None,  # type: ignore[arg-type]
+            )
+
     def test_a_missing_column_is_reported_clearly(self) -> None:
         from lancedb_ray.datasink import _align_to_schema
 
         full = make_table(3)
         dropped = full.drop_columns(["label"])
-        with pytest.raises(ValueError, match="missing column"):
+        with pytest.raises(ValueError, match=r"missing column\(s\) \['label'\]"):
             _align_to_schema(dropped, full.schema)
+
+    def test_an_extra_column_is_refused_rather_than_dropped(self) -> None:
+        from lancedb_ray.datasink import _align_to_schema
+
+        first = make_table(3)
+        with pytest.raises(ValueError, match=r"\['score'\] the first lacks"):
+            _align_to_schema(with_score(first), first.schema)
+
+    @pytest.mark.parametrize("schema_mode", ["error", "merge"])
+    def test_a_later_block_with_another_column_fails_the_task(
+        self, seeded_spec: LanceDBConnectionSpec, schema_mode: str
+    ) -> None:
+        """Before, ``score`` was dropped from the second block and the task passed."""
+        sink = LanceDBDatasink(seeded_spec, "items", schema_mode=schema_mode)  # type: ignore[arg-type]
+        sink.on_write_start(make_table(1).schema)
+        version = TestColumnReconciliation.items(seeded_spec).version
+
+        with pytest.raises(ValueError, match=r"\['score'\]"):
+            sink.write(
+                iter([make_table(3, start=100), with_score(make_table(3, start=200))]),
+                ctx=None,  # type: ignore[arg-type]
+            )
+
+        table = TestColumnReconciliation.items(seeded_spec)
+        assert table.version == version
+        assert "score" not in table.schema.names
 
     def test_matching_order_is_passed_through_untouched(self) -> None:
         from lancedb_ray.datasink import _align_to_schema

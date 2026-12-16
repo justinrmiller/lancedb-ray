@@ -27,6 +27,7 @@ from ._schema import (
     evolve_table,
     new_columns_error,
     validate_schema_mode,
+    with_declared_types,
 )
 from .connection import (
     LanceDBConnectionSpec,
@@ -399,9 +400,9 @@ def write_lancedb(
             took ~4 minutes and 65,536 had not finished after 20. A warning is
             logged when the product looks large enough to dominate.
         schema: Schema used when creating the table. Defaults to the dataset's.
-            With ``schema_mode="merge"`` it also describes the input, so it sets
-            the types of the columns that get added, and on the fragment path
-            it saves the read Ray would otherwise make to find the schema.
+            With ``schema_mode="merge"`` it also sets the type of any column
+            that gets added and that it lists. Which columns get added is
+            decided by the rows, not by this schema.
         transform_fn: Optional per-batch transform applied before writing.
             On the API path the sink applies it per batch; on the fragment path
             it runs as its own Ray stage beforehand, so the write itself still
@@ -800,12 +801,15 @@ def _write_local_fragments(
 
     write_schema = schema
     if schema_mode == "merge" and lance_mode == "append":
-        ds = _merge_new_columns(ds, spec, table, schema)
-        # The blocks now carry the table's own column order and types, which
-        # is what Lance checks an append against, so let lance-ray take the
-        # schema from them rather than from a caller's that may be ordered
-        # differently.
-        write_schema = None
+        merged = _merge_new_columns(ds, spec, table, schema)
+        if merged is not ds:
+            # The blocks now carry the table's own column order and types,
+            # which is what Lance checks an append against, so let lance-ray
+            # take the schema from them rather than from a caller's that may
+            # be ordered differently. When nothing was lined up (Ray reported
+            # no schema), the caller's schema stays, as in error mode.
+            ds = merged
+            write_schema = None
 
     try:
         lance_ray.write_lance(
@@ -825,7 +829,7 @@ def _write_local_fragments(
         )
     except Exception as error:
         if lance_mode == "append":
-            _explain_new_columns(ds, spec, table, schema, error)
+            _explain_new_columns(ds, spec, table, error)
         raise
 
     if mode == "overwrite" and exists:
@@ -906,28 +910,32 @@ def _merge_new_columns(
     """Add the input's new columns to the table, then line the input up with it.
 
     The fragment path learns nothing about the input until Ray runs it, so the
-    schema is read up front: the caller's ``schema`` when given, else the first
-    block Ray produces. That is the cost of ``schema_mode="merge"`` here, and
-    only that mode pays it. An input with no rows has no schema to read and no
-    column to add, so it goes through untouched.
+    rows' schema is read up front. Ray answers from metadata when it can (a
+    Parquet or Arrow source with no map after it) and otherwise runs the
+    pipeline for one block. That is the cost of ``schema_mode="merge"`` here,
+    and only that mode pays it. The rows decide which columns are added; the
+    caller's ``schema`` only sets the types of those it lists, as on the table
+    API path. An input with no rows has no schema to read and no column to
+    add, so it goes through untouched.
 
     Lance refuses an append whose columns differ from the dataset's in order,
     and the columns just added sit at the end of the table whatever order the
     input had them in. So every block is put into the table's column order and
     cast to its types, which the table API path does implicitly.
     """
-    input_schema = schema if schema is not None else _arrow_schema(ds)
-    if input_schema is None:
+    rows_schema = _arrow_schema(ds)
+    if rows_schema is None:
         logger.debug("No input schema for %r; adding no columns.", table)
         return ds
 
     def open_table() -> Any:
         return connect(spec).open_table(table)
 
-    evolve_table(open_table, input_schema, table_name=table)
+    evolve_table(open_table, with_declared_types(rows_schema, schema), table_name=table)
     target = open_table().schema
     return ds.map_batches(
-        functools.partial(_conform_to_table, target=target), batch_format="pyarrow"
+        functools.partial(_conform_to_table, target=target, table=table),
+        batch_format="pyarrow",
     )
 
 
@@ -935,7 +943,6 @@ def _explain_new_columns(
     ds: Dataset,
     spec: LanceDBConnectionSpec,
     table: str,
-    schema: Optional[pa.Schema],
     error: Exception,
 ) -> None:
     """Name the columns behind a failed append, if that is what failed it.
@@ -944,7 +951,8 @@ def _explain_new_columns(
     with an ``OSError`` that names neither the column nor the fix. The table
     API path checks each task's rows before writing them; here the check
     would cost every append a read of its input, so the schema is only read
-    once the append has already failed.
+    once the append has already failed. It is the rows' schema, not the
+    caller's ``schema=``: only a column the rows carry can fail the append.
 
     Raises the named error when there are new columns, and returns otherwise
     so the caller re-raises the original.
@@ -953,7 +961,7 @@ def _explain_new_columns(
         # lance-ray's own argument checks, raised before anything runs (file
         # sizing, mode against existence). A column diagnosis would bury them.
         return
-    input_schema = schema if schema is not None else _arrow_schema(ds)
+    input_schema = _arrow_schema(ds)
     if input_schema is None:
         return
     try:
@@ -965,13 +973,26 @@ def _explain_new_columns(
         raise new_columns_error(table, diff) from error
 
 
-def _conform_to_table(block: pa.Table, *, target: pa.Schema) -> pa.Table:
+def _conform_to_table(block: pa.Table, *, target: pa.Schema, table: str) -> pa.Table:
     """Put a block's columns in the table's order and cast them to its types.
 
     Columns the block lacks are left out rather than invented, so a block
     missing one of the table's columns fails in Lance exactly as it would have
     without ``schema_mode="merge"``.
+
+    A column the table lacks is an error, not something to drop: the columns
+    were added from the schema Ray reported before the write, and a block that
+    carries one beyond it (blocks of one input with different columns) would
+    otherwise lose that column's values without a word.
     """
+    extra = [name for name in block.column_names if name not in target.names]
+    if extra:
+        raise ValueError(
+            f"A block has column(s) {extra} that table {table!r} does not. "
+            "schema_mode='merge' added the columns in the input's schema as Ray "
+            "reported it before the write, and these were not in it: every "
+            "block of one write has to carry the same columns."
+        )
     names = [name for name in target.names if name in block.column_names]
     return block.select(names).cast(pa.schema([target.field(name) for name in names]))
 
