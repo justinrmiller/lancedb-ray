@@ -45,11 +45,13 @@ dependencies = [
     "lance-ray>=0.5.0",
     # Imported directly (io.py, connection.py), so declared rather than left to
     # arrive through lance-ray. 9.0 is lance-ray's own floor.
-    # The cap is lance-ray's, not ours: lance-ray 0.5.0 imports
-    # lance.dataset.Index, which pylance 15 removed, so every local read and
-    # fragment-path write fails with an ImportError. lance-ray fixed it on main
-    # (lance-format/lance-ray#5329) but has not released it; drop the cap and
-    # raise the lance-ray floor once a release carries that fix.
+    # The cap is lance-ray's, not ours: lance-ray 0.5.0 imports Index from
+    # lance.dataset, and pylance 15 moved it to lance.Index without keeping the
+    # old import path, so every local read and fragment-path write fails with
+    # an ImportError. lance-ray switched to the new import on main
+    # (lance-format/lance-ray#5331), which also requires pylance 15, but has
+    # not released it. Once a release carries it, drop the cap and raise the
+    # lance-ray floor to that release in the same change.
     "pylance>=9.0.0,<15",
     "pyarrow>=17.0.0",
 ]
