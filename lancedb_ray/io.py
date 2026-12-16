@@ -564,8 +564,15 @@ def _can_race(concurrency: Optional[int]) -> bool:
     return concurrency is None or concurrency > 1
 
 
-#: Ray shuffle strategies that implement key-based repartitioning.
-_HASH_SHUFFLE_STRATEGIES = ("hash_shuffle", "hash_shuffle_v2", "gpu_shuffle")
+#: Ray shuffle strategies that implement key-based repartitioning. Ray 2.61
+#: renamed ``hash_shuffle_v2`` to ``shuffle_v2`` and made it the default; both
+#: spellings stay, because the floor (2.53) still reports the old one.
+_HASH_SHUFFLE_STRATEGIES = (
+    "hash_shuffle",
+    "hash_shuffle_v2",
+    "shuffle_v2",
+    "gpu_shuffle",
+)
 
 
 def _require_hash_shuffle() -> None:
