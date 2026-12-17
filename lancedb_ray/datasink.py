@@ -32,6 +32,14 @@ from ._retry import (
     is_definitely_not_applied,
     is_transient,
 )
+from ._schema import (
+    SchemaMode,
+    diff_schema,
+    evolve_table,
+    new_columns_error,
+    validate_schema_mode,
+    with_declared_types,
+)
 from .connection import LanceDBConnectionSpec, connect, list_table_names
 
 if TYPE_CHECKING:
@@ -170,19 +178,62 @@ def _align_to_schema(block: pa.Table, schema: pa.Schema) -> pa.Table:
     C data interface error rather than anything mentioning columns.
 
     Raises:
-        ValueError: If the block is missing a column the schema requires, which
-            is a genuine mismatch rather than an ordering difference.
+        ValueError: If the block is missing a column the schema has, or has one
+            the schema lacks. Either is a genuine mismatch rather than an
+            ordering difference. An extra column in particular cannot just be
+            selected away: its values would be lost without a word, and the
+            check on new columns, which sees only the first block's schema,
+            would never learn of it.
     """
     if block.schema.names == schema.names:
         return block
 
     missing = [name for name in schema.names if name not in block.schema.names]
-    if missing:
+    extra = [name for name in block.schema.names if name not in schema.names]
+    if missing or extra:
+        problems = []
+        if missing:
+            problems.append(f"is missing column(s) {missing}")
+        if extra:
+            problems.append(f"has column(s) {extra} the first lacks")
         raise ValueError(
-            f"Block is missing column(s) {missing} required by the write "
+            f"A block {' and '.join(problems)}, against the first block's "
             f"schema {schema.names}. All blocks in a write must share a schema."
         )
     return block.select(list(schema.names))
+
+
+def _unify_block_types(
+    schema: pa.Schema, batches: list[pa.RecordBatch]
+) -> tuple[pa.Schema, list[pa.RecordBatch]]:
+    """Give one task's batches a single schema when their types differ.
+
+    :func:`_align_to_schema` makes every block carry the first block's columns
+    in its order, but not its types. A column all null in the first block is
+    typed ``null`` there and ``double`` in the next, say, and a reader declared
+    with the first block's schema then refuses the second. That happens inside
+    the write, where ``on_batch_error="skip"`` would drop the whole task's rows
+    for it. So the types are widened to what every batch can be cast to
+    instead, the way Arrow promotes them when concatenating.
+
+    Raises:
+        ValueError: If a column's types cannot be reconciled (``string`` in one
+            block, ``double`` in another).
+    """
+    if all(batch.schema.equals(schema) for batch in batches):
+        return schema, batches
+    try:
+        unified = pa.unify_schemas(
+            [schema, *(batch.schema for batch in batches)],
+            promote_options="permissive",
+        )
+        return unified, [batch.cast(unified) for batch in batches]
+    except (pa.ArrowException, TypeError, ValueError) as error:
+        raise ValueError(
+            f"The blocks of one write carry a column under different types that "
+            f"cannot be reconciled ({error}). All blocks in a write must share "
+            "a schema."
+        ) from error
 
 
 class LanceDBDatasink(Datasink[WriteStats]):
@@ -220,6 +271,14 @@ class LanceDBDatasink(Datasink[WriteStats]):
         write_parallelism: How many parts the client uploads concurrently
             within one transaction.
         retry_policy: Retry behaviour for failed batches.
+        schema_mode: What an append or upsert into an existing table does with
+            columns the rows have and the table lacks. ``error`` (default)
+            fails the write with an error that names them. ``merge`` adds them
+            to the table, as nullable columns that read as null for existing
+            rows, before any rows are written. Either way the check is made on
+            the rows as they reach LanceDB, after ``transform_fn``. A column's
+            type comes from ``schema`` when it lists the column, else from the
+            rows.
     """
 
     def __init__(
@@ -240,8 +299,10 @@ class LanceDBDatasink(Datasink[WriteStats]):
         when_not_matched_by_source_delete: Union[bool, str] = False,
         on_batch_error: OnBatchError = "raise",
         retry_policy: Optional[RetryPolicy] = None,
+        schema_mode: SchemaMode = "error",
     ) -> None:
         normalized_on = validate_write_args(mode, on)
+        validate_schema_mode(schema_mode)
         if rows_per_transaction <= 0:
             raise ValueError(
                 f"rows_per_transaction must be positive, got {rows_per_transaction}"
@@ -273,6 +334,10 @@ class LanceDBDatasink(Datasink[WriteStats]):
         self._when_not_matched_insert_all = when_not_matched_insert_all
         self._when_not_matched_by_source_delete = when_not_matched_by_source_delete
         self._on_batch_error: OnBatchError = on_batch_error
+        self._schema_mode: SchemaMode = schema_mode
+        # The existing table's schema, taken on the driver in on_write_start
+        # for an append or upsert. None when this write creates the table.
+        self._table_schema: Optional[pa.Schema] = None
         if retry_policy is not None:
             self._retry_policy = retry_policy
         elif mode == "upsert":
@@ -336,6 +401,50 @@ class LanceDBDatasink(Datasink[WriteStats]):
             db.create_table(
                 self._table_name, schema=effective_schema, mode="create", exist_ok=True
             )
+        else:
+            # Snapshot the schema for the write tasks, which compare their rows
+            # against it. The check cannot be made here: Ray reports the schema
+            # of the first bundle entering the write operator, and when it fuses
+            # an upstream map_batches into that operator, that bundle predates
+            # the map. A map that adds a column would go unseen, and one that
+            # drops a column would be refused though the write would succeed.
+            self._table_schema = db.open_table(self._table_name).schema
+
+    def _reconcile_columns(self, table: Any, schema: pa.Schema) -> Any:
+        """Handle columns this task's rows have and the table lacked.
+
+        Left alone, such a column fails the write with a backend error ("field
+        'x' does not exist in table schema"). ``error`` mode raises one that
+        names the columns and the way out instead. ``merge`` mode adds them,
+        then returns a fresh handle so the write sees the new schema.
+
+        Every task that finds new columns tries to add them, so all but the
+        first find them already added; :func:`evolve_table` re-reads the table
+        and accepts that. The snapshot is compared first, so a write that adds
+        no columns costs nothing extra; the table itself is read only when the
+        snapshot shows new columns.
+        """
+        if self._table_schema is None:
+            return table
+        if not diff_schema(self._table_schema, schema):
+            return table
+        if self._schema_mode == "error":
+            # The snapshot predates the write. Another writer may have added
+            # the columns since, and then the rows fit the table as it is now.
+            diff = diff_schema(table.schema, schema)
+            if not diff:
+                return table
+            raise new_columns_error(self._table_name, diff)
+
+        def open_table() -> Any:
+            return connect(self._spec).open_table(self._table_name)
+
+        evolve_table(
+            open_table,
+            with_declared_types(schema, self._schema),
+            table_name=self._table_name,
+        )
+        return open_table()
 
     def write(self, blocks: Iterable[Block], ctx: TaskContext) -> WriteStats:
         """Write one task's blocks as a single LanceDB transaction by default.
@@ -378,6 +487,9 @@ class LanceDBDatasink(Datasink[WriteStats]):
 
         if not batches or schema is None:
             return stats
+
+        schema, batches = _unify_block_types(schema, batches)
+        table = self._reconcile_columns(table, schema)
 
         if self._max_rows_per_request is not None or (
             self._max_bytes_per_request is not None

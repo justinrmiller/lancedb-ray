@@ -164,6 +164,58 @@ class TestLiveRoundTrip:
         assert read_lancedb(live_table, uri=LIVE_URI, **live_kwargs()).count() == 150
 
 
+class TestLiveSchemaEvolution:
+    """What ``FakeRemoteTable.add_columns`` stands in for in the fake suite."""
+
+    def test_merge_adds_a_column_on_append_and_upsert(self, live_table: str) -> None:
+        def scored(table: pa.Table) -> pa.Table:
+            scores = [i / 2 for i in table.column("id").to_pylist()]
+            return table.append_column("score", pa.array(scores, pa.float64()))
+
+        write_lancedb(
+            ray.data.from_arrow(make_table(100)),
+            live_table,
+            uri=LIVE_URI,
+            mode="create",
+            **live_kwargs(),
+        )
+        with pytest.raises(ValueError, match="schema_mode='merge'"):
+            write_lancedb(
+                ray.data.from_arrow(scored(make_table(10, start=100))),
+                live_table,
+                uri=LIVE_URI,
+                mode="append",
+                **live_kwargs(),
+            )
+
+        write_lancedb(
+            ray.data.from_arrow(make_table(10, start=100)).map_batches(
+                scored, batch_format="pyarrow"
+            ),
+            live_table,
+            uri=LIVE_URI,
+            mode="append",
+            schema_mode="merge",
+            **live_kwargs(),
+        )
+        write_lancedb(
+            ray.data.from_arrow(scored(make_table(10, start=50))),
+            live_table,
+            uri=LIVE_URI,
+            mode="upsert",
+            on="id",
+            schema_mode="merge",
+            **live_kwargs(),
+        )
+
+        ds = read_lancedb(live_table, uri=LIVE_URI, **live_kwargs())
+        scores = {int(r["id"]): r["score"] for r in ds.take_all()}
+        assert len(scores) == 110
+        assert scores[0] is None
+        assert scores[55] == 27.5
+        assert scores[105] == 52.5
+
+
 class TestLiveCapabilities:
     def test_remote_tables_really_do_refuse_fragment_access(
         self, live_table: str

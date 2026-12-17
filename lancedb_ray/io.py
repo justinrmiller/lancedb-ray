@@ -10,6 +10,7 @@ and expose the same surface either way.
 
 from __future__ import annotations
 
+import functools
 import logging
 from collections.abc import Callable, Mapping
 from enum import Enum
@@ -20,6 +21,14 @@ import ray
 from ray.data import Dataset
 
 from ._retry import RetryPolicy
+from ._schema import (
+    SchemaMode,
+    diff_schema,
+    evolve_table,
+    new_columns_error,
+    validate_schema_mode,
+    with_declared_types,
+)
 from .connection import (
     LanceDBConnectionSpec,
     connect,
@@ -326,6 +335,7 @@ def write_lancedb(
     data_storage_version: Optional[str] = None,
     enable_stable_row_ids: bool = False,
     retry_policy: Optional[RetryPolicy] = None,
+    schema_mode: SchemaMode = "error",
     ray_remote_args: Optional[dict[str, Any]] = None,
     concurrency: Optional[int] = None,
 ) -> None:
@@ -390,6 +400,9 @@ def write_lancedb(
             took ~4 minutes and 65,536 had not finished after 20. A warning is
             logged when the product looks large enough to dominate.
         schema: Schema used when creating the table. Defaults to the dataset's.
+            With ``schema_mode="merge"`` it also sets the type of any column
+            that gets added and that it lists. Which columns get added is
+            decided by the rows, not by this schema.
         transform_fn: Optional per-batch transform applied before writing.
             On the API path the sink applies it per batch; on the fragment path
             it runs as its own Ray stage beforehand, so the write itself still
@@ -437,6 +450,16 @@ def write_lancedb(
         write_parallelism: How many parts the client uploads concurrently
             within one transaction, on the API path.
         ray_remote_args: Resource arguments for the write tasks.
+        schema_mode: What an ``append`` or ``upsert`` into an existing table
+            does with input columns the table lacks. ``"error"`` (the default)
+            refuses the write. ``"merge"`` adds them to the table before writing,
+            as nullable columns that read as null for every existing row. Only
+            top-level columns are added; a column both sides already have is
+            written exactly as it is in ``"error"`` mode. Adding columns is a
+            commit of its own, so a fragment-path append that adds any moves the
+            table forward two versions rather than one, and if the write then
+            fails the new columns stay behind, empty -- a retry finds them and
+            adds nothing. No effect on ``create`` or ``overwrite``.
         concurrency: Maximum number of concurrent write tasks. Local upserts
             default to 4 because concurrent merge-insert contends on the
             dataset commit lock.
@@ -463,6 +486,7 @@ def write_lancedb(
     # and fail much later with a confusing storage-level error.
     _validate_concurrency(concurrency)
     normalized_on = validate_write_args(mode, on)
+    validate_schema_mode(schema_mode)
 
     if concurrency is None and not spec.is_remote and mode == "upsert":
         # Resolved here rather than at the write, because the hash partition
@@ -492,6 +516,7 @@ def write_lancedb(
             spec,
             table,
             mode=mode,
+            schema_mode=schema_mode,
             schema=schema,
             max_rows_per_file=max_rows_per_file,
             min_rows_per_file=min_rows_per_file,
@@ -525,6 +550,7 @@ def write_lancedb(
         when_not_matched_by_source_delete=when_not_matched_by_source_delete,
         on_batch_error=on_batch_error,
         retry_policy=retry_policy,
+        schema_mode=schema_mode,
     )
     ds.write_datasink(
         datasink, ray_remote_args=ray_remote_args, concurrency=concurrency
@@ -564,8 +590,15 @@ def _can_race(concurrency: Optional[int]) -> bool:
     return concurrency is None or concurrency > 1
 
 
-#: Ray shuffle strategies that implement key-based repartitioning.
-_HASH_SHUFFLE_STRATEGIES = ("hash_shuffle", "hash_shuffle_v2", "gpu_shuffle")
+#: Ray shuffle strategies that implement key-based repartitioning. Ray 2.61
+#: renamed ``hash_shuffle_v2`` to ``shuffle_v2`` and made it the default; both
+#: spellings stay, because the floor (2.53) still reports the old one.
+_HASH_SHUFFLE_STRATEGIES = (
+    "hash_shuffle",
+    "hash_shuffle_v2",
+    "shuffle_v2",
+    "gpu_shuffle",
+)
 
 
 def _require_hash_shuffle() -> None:
@@ -724,6 +757,7 @@ def _write_local_fragments(
     table: str,
     *,
     mode: WriteMode,
+    schema_mode: SchemaMode = "error",
     schema: Optional[pa.Schema],
     max_rows_per_file: int,
     min_rows_per_file: int,
@@ -765,19 +799,38 @@ def _write_local_fragments(
     # version is recorded here to tell the two apart afterwards.
     version_before = _dataset_version(dataset_uri, spec) if exists else None
 
-    lance_ray.write_lance(
-        ds,
-        uri=dataset_uri,
-        schema=schema,
-        mode=lance_mode,
-        max_rows_per_file=max_rows_per_file,
-        min_rows_per_file=min_rows_per_file,
-        data_storage_version=data_storage_version,
-        enable_stable_row_ids=enable_stable_row_ids,
-        storage_options=dict(spec.storage_options) if spec.storage_options else None,
-        ray_remote_args=ray_remote_args,
-        concurrency=concurrency,
-    )
+    write_schema = schema
+    if schema_mode == "merge" and lance_mode == "append":
+        merged = _merge_new_columns(ds, spec, table, schema)
+        if merged is not ds:
+            # The blocks now carry the table's own column order and types,
+            # which is what Lance checks an append against, so let lance-ray
+            # take the schema from them rather than from a caller's that may
+            # be ordered differently. When nothing was lined up (Ray reported
+            # no schema), the caller's schema stays, as in error mode.
+            ds = merged
+            write_schema = None
+
+    try:
+        lance_ray.write_lance(
+            ds,
+            uri=dataset_uri,
+            schema=write_schema,
+            mode=lance_mode,
+            max_rows_per_file=max_rows_per_file,
+            min_rows_per_file=min_rows_per_file,
+            data_storage_version=data_storage_version,
+            enable_stable_row_ids=enable_stable_row_ids,
+            storage_options=dict(spec.storage_options)
+            if spec.storage_options
+            else None,
+            ray_remote_args=ray_remote_args,
+            concurrency=concurrency,
+        )
+    except Exception as error:
+        if lance_mode == "append":
+            _explain_new_columns(ds, spec, table, error)
+        raise
 
     if mode == "overwrite" and exists:
         _finish_empty_overwrite(spec, table, dataset_uri, schema, version_before)
@@ -848,13 +901,113 @@ def _write_local_fragments(
         ) from error
 
 
+def _merge_new_columns(
+    ds: Dataset,
+    spec: LanceDBConnectionSpec,
+    table: str,
+    schema: Optional[pa.Schema],
+) -> Dataset:
+    """Add the input's new columns to the table, then line the input up with it.
+
+    The fragment path learns nothing about the input until Ray runs it, so the
+    rows' schema is read up front. Ray answers from metadata when it can (a
+    Parquet or Arrow source with no map after it) and otherwise runs the
+    pipeline for one block. That is the cost of ``schema_mode="merge"`` here,
+    and only that mode pays it. The rows decide which columns are added; the
+    caller's ``schema`` only sets the types of those it lists, as on the table
+    API path. An input with no rows has no schema to read and no column to
+    add, so it goes through untouched.
+
+    Lance refuses an append whose columns differ from the dataset's in order,
+    and the columns just added sit at the end of the table whatever order the
+    input had them in. So every block is put into the table's column order and
+    cast to its types, which the table API path does implicitly.
+    """
+    rows_schema = _arrow_schema(ds)
+    if rows_schema is None:
+        logger.debug("No input schema for %r; adding no columns.", table)
+        return ds
+
+    def open_table() -> Any:
+        return connect(spec).open_table(table)
+
+    evolve_table(open_table, with_declared_types(rows_schema, schema), table_name=table)
+    target = open_table().schema
+    return ds.map_batches(
+        functools.partial(_conform_to_table, target=target, table=table),
+        batch_format="pyarrow",
+    )
+
+
+def _explain_new_columns(
+    ds: Dataset,
+    spec: LanceDBConnectionSpec,
+    table: str,
+    error: Exception,
+) -> None:
+    """Name the columns behind a failed append, if that is what failed it.
+
+    An input column the dataset lacks fails a fragment append inside Lance
+    with an ``OSError`` that names neither the column nor the fix. The table
+    API path checks each task's rows before writing them; here the check
+    would cost every append a read of its input, so the schema is only read
+    once the append has already failed. It is the rows' schema, not the
+    caller's ``schema=``: only a column the rows carry can fail the append.
+
+    Raises the named error when there are new columns, and returns otherwise
+    so the caller re-raises the original.
+    """
+    if isinstance(error, ValueError):
+        # lance-ray's own argument checks, raised before anything runs (file
+        # sizing, mode against existence). A column diagnosis would bury them.
+        return
+    input_schema = _arrow_schema(ds)
+    if input_schema is None:
+        return
+    try:
+        table_schema = connect(spec).open_table(table).schema
+    except Exception:  # noqa: BLE001 - only an explanation; keep the real error
+        return
+    diff = diff_schema(table_schema, input_schema)
+    if diff:
+        raise new_columns_error(table, diff) from error
+
+
+def _conform_to_table(block: pa.Table, *, target: pa.Schema, table: str) -> pa.Table:
+    """Put a block's columns in the table's order and cast them to its types.
+
+    Columns the block lacks are left out rather than invented, so a block
+    missing one of the table's columns fails in Lance exactly as it would have
+    without ``schema_mode="merge"``.
+
+    A column the table lacks is an error, not something to drop: the columns
+    were added from the schema Ray reported before the write, and a block that
+    carries one beyond it (blocks of one input with different columns) would
+    otherwise lose that column's values without a word.
+    """
+    extra = [name for name in block.column_names if name not in target.names]
+    if extra:
+        raise ValueError(
+            f"A block has column(s) {extra} that table {table!r} does not. "
+            "schema_mode='merge' added the columns in the input's schema as Ray "
+            "reported it before the write, and these were not in it: every "
+            "block of one write has to carry the same columns."
+        )
+    names = [name for name in target.names if name in block.column_names]
+    return block.select(names).cast(pa.schema([target.field(name) for name in names]))
+
+
 def _arrow_schema(ds: Dataset) -> Optional[pa.Schema]:
     """The dataset's own Arrow schema, or ``None`` if Ray cannot report one.
 
-    Only called on the recovery path, where the write produced no fragments and
-    the input was therefore empty -- so ``fetch_if_missing`` re-executes an
-    empty plan rather than real work. ``Dataset.schema`` returns Ray's wrapper,
-    which carries the Arrow schema underneath.
+    ``fetch_if_missing`` makes Ray run the pipeline for one block when the
+    schema is not already known. That is free on the recovery path, where the
+    write produced no fragments and the input was therefore empty, and it is
+    the cost ``schema_mode="merge"`` accepts on the fragment path.
+
+    ``Dataset.schema`` returns Ray's wrapper. For Arrow blocks it carries the
+    Arrow schema underneath; for pandas blocks it carries a pandas one, whose
+    column types Ray still converts to Arrow.
     """
     try:
         reported = ds.schema(fetch_if_missing=True)
@@ -862,7 +1015,13 @@ def _arrow_schema(ds: Dataset) -> Optional[pa.Schema]:
         logger.debug("Could not resolve the dataset schema: %s", error)
         return None
     base = getattr(reported, "base_schema", reported)
-    return base if isinstance(base, pa.Schema) else None
+    if isinstance(base, pa.Schema):
+        return base
+    names = getattr(reported, "names", None)
+    types = getattr(reported, "types", None)
+    if names and types and all(isinstance(t, pa.DataType) for t in types):
+        return pa.schema(list(zip(names, types, strict=True)))
+    return None
 
 
 def _input_row_count(ds: Dataset) -> Optional[int]:

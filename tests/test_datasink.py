@@ -6,6 +6,7 @@ injection is deterministic and no backoff time is actually spent.
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 import lancedb
@@ -317,6 +318,140 @@ class TestBatching:
         assert sink.write(iter([make_table(10)]), ctx=None).num_rows == 0  # type: ignore[arg-type]
 
 
+def with_score(table: pa.Table, scores: str = "float64") -> pa.Table:
+    """``table`` plus a ``score`` column the seeded table lacks."""
+    values = [i / 2 for i in range(table.num_rows)]
+    return table.append_column("score", pa.array(values, pa.type_for_alias(scores)))
+
+
+class TestColumnReconciliation:
+    """``schema_mode``, judged on the rows a task writes, not on Ray's schema."""
+
+    @staticmethod
+    def items(spec: LanceDBConnectionSpec) -> Any:
+        return lancedb.connect(spec.uri, **spec.connect_kwargs()).open_table("items")
+
+    def test_error_mode_names_the_columns_and_writes_nothing(
+        self, seeded_spec: LanceDBConnectionSpec
+    ) -> None:
+        sink = LanceDBDatasink(seeded_spec, "items")
+        sink.on_write_start(make_table(1).schema)
+        version = self.items(seeded_spec).version
+
+        with pytest.raises(ValueError, match=r"\['score'\].*schema_mode='merge'"):
+            sink.write(iter([with_score(make_table(5, start=100))]), ctx=None)  # type: ignore[arg-type]
+
+        table = self.items(seeded_spec)
+        assert table.version == version
+        assert table.count_rows() == 100
+
+    def test_error_mode_ignores_what_ray_reported(
+        self, seeded_spec: LanceDBConnectionSpec
+    ) -> None:
+        """Ray reports a fused map's input, which may carry columns it drops."""
+        sink = LanceDBDatasink(seeded_spec, "items")
+        sink.on_write_start(with_score(make_table(1)).schema)
+
+        stats = sink.write(iter([make_table(5, start=100)]), ctx=None)  # type: ignore[arg-type]
+
+        assert stats.num_rows == 5
+
+    def test_error_mode_accepts_columns_added_since_the_snapshot(
+        self, seeded_spec: LanceDBConnectionSpec
+    ) -> None:
+        """Another writer added ``score`` after on_write_start; the rows fit now."""
+        sink = LanceDBDatasink(seeded_spec, "items")
+        sink.on_write_start(make_table(1).schema)
+        self.items(seeded_spec).add_columns(pa.schema([("score", pa.float64())]))
+
+        stats = sink.write(iter([with_score(make_table(5, start=100))]), ctx=None)  # type: ignore[arg-type]
+
+        assert stats.num_rows == 5
+
+    def test_skip_does_not_swallow_a_new_column(
+        self, seeded_spec: LanceDBConnectionSpec
+    ) -> None:
+        """Every batch would fail the same way, so dropping them loses everything."""
+        sink = LanceDBDatasink(seeded_spec, "items", on_batch_error="skip")
+        sink.on_write_start(make_table(1).schema)
+
+        with pytest.raises(ValueError, match="score"):
+            sink.write(iter([with_score(make_table(5, start=100))]), ctx=None)  # type: ignore[arg-type]
+
+    def test_merge_adds_the_columns_before_writing(
+        self, seeded_spec: LanceDBConnectionSpec
+    ) -> None:
+        sink = LanceDBDatasink(seeded_spec, "items", schema_mode="merge")
+        sink.on_write_start(make_table(1).schema)
+
+        sink.write(iter([with_score(make_table(4, start=100))]), ctx=None)  # type: ignore[arg-type]
+
+        table = self.items(seeded_spec)
+        assert table.schema.field("score").nullable
+        rows = {
+            r["id"]: r["score"]
+            for r in table.search(None).limit(None).to_arrow().to_pylist()
+        }
+        assert rows[0] is None
+        assert rows[103] == 1.5
+
+    def test_merge_checks_the_transforms_output(
+        self, seeded_spec: LanceDBConnectionSpec
+    ) -> None:
+        sink = LanceDBDatasink(
+            seeded_spec, "items", schema_mode="merge", transform_fn=with_score
+        )
+        sink.on_write_start(make_table(1).schema)
+
+        sink.write(iter([make_table(4, start=100)]), ctx=None)  # type: ignore[arg-type]
+
+        assert "score" in self.items(seeded_spec).schema.names
+
+    def test_merge_takes_a_declared_type(
+        self, seeded_spec: LanceDBConnectionSpec
+    ) -> None:
+        declared = with_score(make_table(1)).schema
+        sink = LanceDBDatasink(
+            seeded_spec, "items", schema=declared, schema_mode="merge"
+        )
+        sink.on_write_start(None)
+
+        sink.write(
+            iter([with_score(make_table(4, start=100), "float32")]),
+            ctx=None,  # type: ignore[arg-type]
+        )
+
+        assert self.items(seeded_spec).schema.field("score").type == pa.float64()
+
+    def test_a_later_task_finds_the_columns_already_added(
+        self, seeded_spec: LanceDBConnectionSpec
+    ) -> None:
+        """Both tasks start from the same snapshot; only the first adds."""
+        first = LanceDBDatasink(seeded_spec, "items", schema_mode="merge")
+        first.on_write_start(make_table(1).schema)
+        second = copy.deepcopy(first)
+
+        first.write(iter([with_score(make_table(4, start=100))]), ctx=None)  # type: ignore[arg-type]
+        version = self.items(seeded_spec).version
+        second.write(iter([with_score(make_table(4, start=200))]), ctx=None)  # type: ignore[arg-type]
+
+        table = self.items(seeded_spec)
+        assert table.version == version + 1
+        assert table.count_rows() == 108
+
+    def test_a_table_this_write_creates_is_left_to_the_backend(
+        self, spec: LanceDBConnectionSpec
+    ) -> None:
+        """Only an existing table is checked: there is no older schema to keep."""
+        sink = LanceDBDatasink(spec, "fresh", schema_mode="merge")
+        sink.on_write_start(make_table(1).schema)
+
+        with pytest.raises(Exception, match="score") as raised:
+            sink.write(iter([with_score(make_table(4))]), ctx=None)  # type: ignore[arg-type]
+
+        assert "schema_mode" not in str(raised.value)
+
+
 class TestRetryAndErrorPolicy:
     def _flaky(self, spec: LanceDBConnectionSpec, failures: int) -> FlakyRemoteTable:
         inner = lancedb.connect(spec.uri, **spec.connect_kwargs())._inner.open_table(  # type: ignore[attr-defined]
@@ -583,13 +718,69 @@ class TestSchemaAlignmentAcrossBlocks:
         assert stats.num_rows == 10
         assert stats.num_batches == 1
 
+    @staticmethod
+    def with_label(table: pa.Table, labels: pa.Array) -> pa.Table:
+        return table.set_column(table.schema.get_field_index("label"), "label", labels)
+
+    def test_a_column_typed_null_in_one_block_takes_the_others_type(
+        self, seeded_spec: LanceDBConnectionSpec
+    ) -> None:
+        """Before, the reader refused the second block and skip dropped both."""
+        sink = LanceDBDatasink(seeded_spec, "items", on_batch_error="skip")
+        all_null = self.with_label(make_table(2, start=100), pa.nulls(2))
+
+        stats = sink.write(
+            iter([all_null, make_table(2, start=200)]),
+            ctx=None,  # type: ignore[arg-type]
+        )
+
+        assert (stats.num_rows, stats.num_skipped_rows) == (4, 0)
+
+    def test_irreconcilable_types_fail_even_under_skip(
+        self, seeded_spec: LanceDBConnectionSpec
+    ) -> None:
+        sink = LanceDBDatasink(seeded_spec, "items", on_batch_error="skip")
+        as_numbers = self.with_label(make_table(2, start=100), pa.array([1.5, 2.5]))
+
+        with pytest.raises(ValueError, match="cannot be reconciled"):
+            sink.write(
+                iter([as_numbers, make_table(2, start=200)]),
+                ctx=None,  # type: ignore[arg-type]
+            )
+
     def test_a_missing_column_is_reported_clearly(self) -> None:
         from lancedb_ray.datasink import _align_to_schema
 
         full = make_table(3)
         dropped = full.drop_columns(["label"])
-        with pytest.raises(ValueError, match="missing column"):
+        with pytest.raises(ValueError, match=r"missing column\(s\) \['label'\]"):
             _align_to_schema(dropped, full.schema)
+
+    def test_an_extra_column_is_refused_rather_than_dropped(self) -> None:
+        from lancedb_ray.datasink import _align_to_schema
+
+        first = make_table(3)
+        with pytest.raises(ValueError, match=r"\['score'\] the first lacks"):
+            _align_to_schema(with_score(first), first.schema)
+
+    @pytest.mark.parametrize("schema_mode", ["error", "merge"])
+    def test_a_later_block_with_another_column_fails_the_task(
+        self, seeded_spec: LanceDBConnectionSpec, schema_mode: str
+    ) -> None:
+        """Before, ``score`` was dropped from the second block and the task passed."""
+        sink = LanceDBDatasink(seeded_spec, "items", schema_mode=schema_mode)  # type: ignore[arg-type]
+        sink.on_write_start(make_table(1).schema)
+        version = TestColumnReconciliation.items(seeded_spec).version
+
+        with pytest.raises(ValueError, match=r"\['score'\]"):
+            sink.write(
+                iter([make_table(3, start=100), with_score(make_table(3, start=200))]),
+                ctx=None,  # type: ignore[arg-type]
+            )
+
+        table = TestColumnReconciliation.items(seeded_spec)
+        assert table.version == version
+        assert "score" not in table.schema.names
 
     def test_matching_order_is_passed_through_untouched(self) -> None:
         from lancedb_ray.datasink import _align_to_schema

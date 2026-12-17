@@ -6,6 +6,7 @@ help:
 	@echo "  build       Install the project with dev dependencies"
 	@echo "  test        Run pytest with coverage"
 	@echo "  test-fast   Run pytest without coverage"
+	@echo "  test-s3     Run the object storage tests against a Floci container (needs Docker/Podman)"
 	@echo "  enterprise  Run live LanceDB Enterprise tests (needs LANCEDB_URI/LANCEDB_API_KEY)"
 	@echo "  lint        Run ruff check, ruff format --check and mypy"
 	@echo "  fix         Auto-fix lint issues and format code"
@@ -30,6 +31,12 @@ test:
 .PHONY: test-fast
 test-fast:
 	uv run pytest -q --no-cov
+
+# Starts a Floci S3 emulator through testcontainers. Fails rather than skips
+# when no container runtime answers, since running it is the whole point.
+.PHONY: test-s3
+test-s3:
+	LANCEDB_RAY_REQUIRE_S3=1 uv run pytest -m object_storage -v --no-cov
 
 .PHONY: enterprise
 enterprise:

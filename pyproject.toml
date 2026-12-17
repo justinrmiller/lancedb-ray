@@ -38,20 +38,35 @@ dependencies = [
     # The vLLM example also needs 2.53, for a different reason; its README
     # covers that.
     "ray[data]>=2.53.0",
-    "lancedb>=0.24.0",
+    # 0.40 is the first LanceDB whose Cloud/Enterprise client can add columns
+    # from a schema (lancedb#4244), which schema_mode="merge" relies on to add
+    # new columns to a db:// table.
+    "lancedb>=0.40.0",
     "lance-ray>=0.5.0",
+    # Imported directly (io.py, connection.py), so declared rather than left to
+    # arrive through lance-ray. 9.0 is lance-ray's own floor.
+    # The cap is lance-ray's, not ours: lance-ray 0.5.0 imports Index from
+    # lance.dataset, and pylance 15 moved it to lance.Index without keeping the
+    # old import path, so every local read and fragment-path write fails with
+    # an ImportError. lance-ray switched to the new import on main
+    # (lance-format/lance-ray#5331), which also requires pylance 15, but has
+    # not released it. Once a release carries it, drop the cap and raise the
+    # lance-ray floor to that release in the same change.
+    "pylance>=9.0.0,<15",
     "pyarrow>=17.0.0",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.4.0",
-    "pytest-cov>=5.0.0",
+    "pytest>=9.0.0",
+    "pytest-cov>=7.0.0",
     "pytest-xdist>=3.6.0",
     "pytest-timeout>=2.3.0",
-    "mypy>=1.11.0",
-    "ruff>=0.8.0",
+    "mypy>=2.0.0",
+    "ruff>=0.17.0",
     "pandas>=2.0.0",
+    # Starts the Floci S3 emulator for tests/test_object_storage.py.
+    "testcontainers-floci>=0.4.0",
 ]
 
 [project.urls]
@@ -93,6 +108,7 @@ addopts = [
 ]
 markers = [
     "enterprise: live tests against a real LanceDB Cloud/Enterprise endpoint (needs LANCEDB_URI + LANCEDB_API_KEY)",
+    "object_storage: tests against a Floci S3 emulator started by testcontainers (need Docker or Podman; skip without one unless LANCEDB_RAY_REQUIRE_S3=1)",
 ]
 
 [tool.coverage.run]
@@ -127,6 +143,8 @@ module = [
     "pyarrow.*",
     "pandas.*",
     "psutil.*",
+    # testcontainers-floci ships no py.typed marker.
+    "floci.*",
 ]
 ignore_missing_imports = true
 

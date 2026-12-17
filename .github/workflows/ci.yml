@@ -28,10 +28,12 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
-      - uses: astral-sh/setup-uv@v5
+      # setup-uv publishes no major or minor tags since v8 (its releases are
+      # immutable), so it is pinned to a full version; `@v10` does not resolve.
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
       - name: Create environment
@@ -54,10 +56,10 @@ jobs:
     # tracebacks, and this is the backstop.
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
       - name: Create environment
@@ -67,8 +69,10 @@ jobs:
       - name: Install
         run: uv pip install -e ".[dev]"
       - name: Test
-        # Live Enterprise tests skip automatically without credentials.
-        run: pytest -v
+        # Live Enterprise tests skip automatically without credentials. The
+        # object storage tests have their own job below, so the emulator is
+        # started once per run rather than once per job.
+        run: pytest -v -m "not object_storage"
 
   # The job above resolves the newest Ray, so on its own it never tests the
   # oldest one pyproject.toml claims to support. A Ray client must match its
@@ -79,10 +83,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
       - name: Create environment
@@ -108,7 +112,41 @@ jobs:
           uv pip install -e ".[dev]" "ray[data]==$floor"
           python -c "import ray; assert ray.__version__ == '$floor', ray.__version__"
       - name: Test
-        run: pytest -v
+        run: pytest -v -m "not object_storage"
+
+  # Object storage takes code paths a local directory never reaches: multipart
+  # uploads, prefix listing, and a commit that has to cross a network. These
+  # tests run them against a Floci S3 emulator that testcontainers starts.
+  # LANCEDB_RAY_REQUIRE_S3 turns "no Docker daemon" from a skip into a failure,
+  # so this job cannot pass by testing nothing.
+  test-object-storage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      LANCEDB_RAY_REQUIRE_S3: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+      - name: Create environment
+        run: |
+          uv venv --python 3.12
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Install
+        run: uv pip install -e ".[dev]"
+      # Pulled up front so a slow registry shows up as its own step rather
+      # than as the first test timing out. The tag comes from the test
+      # harness, which is the one place it is pinned.
+      - name: Pull the Floci image
+        run: |
+          image="$(python -c 'import sys; sys.path.insert(0, "tests"); import _floci; print(_floci.FLOCI_IMAGE)')"
+          echo "Floci image: $image"
+          docker pull "$image"
+      - name: Test
+        run: pytest -v -m object_storage --no-cov
 
   # Packaging breaks quietly: a missing file or bad metadata only shows up at
   # upload time, when the version number has already been burned. Build the
@@ -116,10 +154,10 @@ jobs:
   package:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
       - name: Build sdist and wheel
@@ -148,10 +186,10 @@ jobs:
     # deadlocked Ray worker, the same failure mode the test job guards against.
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
       - name: Create environment
@@ -185,7 +223,7 @@ jobs:
 
       - name: Upload results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: benchmark-results
           path: ${{ runner.temp }}/bench-results

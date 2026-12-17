@@ -35,6 +35,35 @@ The fake is installed on Ray workers too, via `runtime_env.worker_process_setup_
 When you add a code path that differs between backends, add the test to the parametrized
 suite rather than writing two versions of it.
 
+## Object storage tests
+
+`tests/test_object_storage.py` runs against S3. A session fixture
+(`tests/_floci.py`) starts the [Floci](https://floci.io/) emulator
+with testcontainers, at the image tag pinned in `FLOCI_IMAGE`, creates a bucket,
+and gives each test its own prefix.
+
+```bash
+make test-s3    # only these, and fail rather than skip without a container runtime
+```
+
+`make test` includes them, and they skip when no Docker daemon is reachable.
+`LANCEDB_RAY_REQUIRE_S3=1` turns that skip into a failure; `make test-s3` and the
+`test-object-storage` CI job set it, so a broken runtime cannot pass as green.
+The other CI jobs run `-m "not object_storage"`, so the container starts in one
+job only.
+
+Podman works through its Docker-compatible socket. On macOS, `podman machine`
+with `podman-mac-helper` installed links it at `/var/run/docker.sock`; otherwise
+point testcontainers at it:
+
+```bash
+export DOCKER_HOST="unix://$(podman machine inspect --format '{{.ConnectionInfo.PodmanSocket.Path}}')"
+```
+
+Under rootless Podman, testcontainers' Ryuk cleanup container may fail to start;
+`TESTCONTAINERS_RYUK_DISABLED=true` skips it, and the fixture stops the emulator
+itself at the end of the session.
+
 ## Live Enterprise tests
 
 `tests/test_enterprise_live.py` mirrors the fake-backed assertions against a real service,

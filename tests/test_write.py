@@ -512,6 +512,38 @@ class TestHashShuffleRequirement:
         )
         assert lancedb.connect(db_dir).open_table("items").count_rows() == 8
 
+    def test_the_guard_agrees_with_ray_about_every_strategy(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Accept exactly the strategies Ray can key-repartition under.
+
+        Asks the installed Ray rather than a list kept in this test, because the
+        list is what drifts: Ray 2.61 renamed hash_shuffle_v2 to shuffle_v2 and
+        made it the default, and a guard that only knew the old name refused
+        every upsert. GPU_SHUFFLE is left out because it needs a GPU to run, not
+        just to plan.
+        """
+        import ray
+        from lancedb_ray.io import _require_hash_shuffle
+        from ray.data.context import DataContext, ShuffleStrategy
+
+        context = DataContext.get_current()
+        for strategy in ShuffleStrategy:
+            if strategy.value == "gpu_shuffle":
+                continue
+            monkeypatch.setattr(context, "shuffle_strategy", strategy)
+            try:
+                ray.data.range(8).repartition(2, keys=["id"]).materialize()
+                ray_can = True
+            except ValueError:
+                ray_can = False
+            try:
+                _require_hash_shuffle()
+                guard_accepts = True
+            except ValueError:
+                guard_accepts = False
+            assert guard_accepts == ray_can, strategy
+
 
 class TestUpsertShuffleAvoidance:
     def test_a_single_task_upsert_skips_the_shuffle(self, db_dir: str) -> None:
