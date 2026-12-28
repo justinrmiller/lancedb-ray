@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.2.0](https://github.com/justinrmiller/lancedb-ray/compare/v0.1.1...v0.2.0) (2026-12-17)
+
+
+### Features
+
+* **io:** add schema_mode="merge" to add new columns on append and upsert ([0ff0143](https://github.com/justinrmiller/lancedb-ray/commit/0ff0143240b7778e441f08a42f34d16339c8e69d))
+
+
+### Bug Fixes
+
+* **deps:** declare pylance, capped below 15 for lance-ray 0.5.0 ([0ff0143](https://github.com/justinrmiller/lancedb-ray/commit/0ff0143240b7778e441f08a42f34d16339c8e69d))
+* **io:** accept Ray 2.61's shuffle_v2 in the upsert shuffle guard ([0ff0143](https://github.com/justinrmiller/lancedb-ray/commit/0ff0143240b7778e441f08a42f34d16339c8e69d))
+* **io:** reconcile column types across a write task's blocks instead of failing or skipping the task ([0ff0143](https://github.com/justinrmiller/lancedb-ray/commit/0ff0143240b7778e441f08a42f34d16339c8e69d))
+* **io:** refuse a block with columns the task's first block lacks instead of dropping them ([0ff0143](https://github.com/justinrmiller/lancedb-ray/commit/0ff0143240b7778e441f08a42f34d16339c8e69d))
+
+
+### Dependencies
+
+* require lancedb 0.40 or newer, the first release that can add columns on Cloud/Enterprise ([0ff0143](https://github.com/justinrmiller/lancedb-ray/commit/0ff0143240b7778e441f08a42f34d16339c8e69d))
+
 ## [0.1.1](https://github.com/justinrmiller/lancedb-ray/compare/v0.1.0...v0.1.1) (2026-09-23)
 
 
